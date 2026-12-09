@@ -1,0 +1,211 @@
+import io, os, time, requests
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.patches import Rectangle
+from PIL import Image
+from Bio.KEGG.KGML import KGML_parser
+
+# ==============================================================================
+# 1. CONFIGURATION FOR E. COLI GLDS-43 (EXPLORATORY RAW P < 0.05 VIEW)
+# ==============================================================================
+CSV_PATH = "GLDS-43_array_differential_expression_GLmicroarray.csv"
+OUTPUT_DIR = "kegg_glds43_diagrams"
+ORG_CODE = "eco"
+KEGG_BASE = "https://rest.kegg.jp"
+
+LFC_COL = "Log2fc_(uG with clinorotation)v(1G on Earth)"
+FDR_COL = "Adj.p.value_(uG with clinorotation)v(1G on Earth)"
+PVAL_COL = "P.value_(uG with clinorotation)v(1G on Earth)"
+
+# Exploratory mode: raw P.value < 0.05 and |log2FC| >= 0.25 (~1.2x change)
+USE_EXPLORATORY_PVAL = True
+VMIN, VMAX = -1.0, 1.0  # Tighter colorbar range so subtle microarray shifts are vivid
+
+PATHWAYS = [
+    "eco02026",  # Biofilm formation - Escherichia coli
+    "eco02020",  # Two-component system
+    "eco02024",  # Quorum sensing
+    "eco02040",  # Flagellar assembly
+    "eco02030",  # Bacterial chemotaxis
+    "eco03070",  # Bacterial secretion system
+    "eco00010",  # Glycolysis / Gluconeogenesis
+    "eco00020",  # Citrate cycle (TCA cycle)
+]
+
+
+# ==============================================================================
+# 2. BUILD KEGG 'eco' LOOKUP & EXPLODE PIPE-DELIMITED PROBESETS
+# ==============================================================================
+def fetch_eco_lookup():
+    print("[INFO] Downloading E. coli ('eco') dictionary from KEGG...")
+    lookup = {}
+
+    r_list = requests.get(f"{KEGG_BASE}/list/{ORG_CODE}", timeout=30)
+    r_list.raise_for_status()
+    for line in r_list.text.strip().splitlines():
+        parts = line.split("\t")
+        kid = parts[0].strip()
+        locus = kid.replace(f"{ORG_CODE}:", "").lower()
+        lookup[locus] = kid
+        lookup[kid.lower()] = kid
+        for sym in parts[-1].split(";")[0].split(","):
+            s = sym.strip().lower()
+            if s and s not in lookup:
+                lookup[s] = kid
+
+    r_conv = requests.get(f"{KEGG_BASE}/conv/{ORG_CODE}/ncbi-geneid", timeout=30)
+    if r_conv.status_code == 200:
+        for line in r_conv.text.strip().splitlines():
+            ncbi_id, kid = line.split("\t")
+            lookup[ncbi_id.replace("ncbi-geneid:", "").strip().lower()] = kid.strip()
+
+    return lookup
+
+
+def load_and_filter_glds43(csv_path: str):
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"Could not find '{csv_path}' in {os.getcwd()}")
+
+    df = pd.read_csv(csv_path)
+    lookup = fetch_eco_lookup()
+
+    df["log2FC"] = pd.to_numeric(df[LFC_COL], errors="coerce")
+    df["FDR"] = pd.to_numeric(df[FDR_COL], errors="coerce")
+    df["PVAL"] = pd.to_numeric(df[PVAL_COL], errors="coerce")
+
+    if USE_EXPLORATORY_PVAL:
+        stat_col, stat_cut, lfc_cut = "PVAL", 0.05, 0.25
+        mode_tag = "Exploratory_P0.05_LFC0.25"
+    else:
+        stat_col, stat_cut, lfc_cut = "FDR", 0.05, 1.0
+        mode_tag = "Standard_FDR0.05_LFC1.0"
+
+    mapped_rows = []
+    for _, row in df.dropna(subset=["log2FC", stat_col]).iterrows():
+        entrez_tokens = str(row.get("ENTREZID", "")).split("|")
+        sym_tokens = str(row.get("SYMBOL", "")).split("|")
+
+        matched_kid = None
+        matched_label = None
+        for tok in entrez_tokens + sym_tokens:
+            clean = tok.replace(".0", "").strip().lower()
+            if clean and clean != "nan" and clean in lookup:
+                matched_kid = lookup[clean]
+                matched_label = tok.strip()
+                break
+
+        if matched_kid:
+            mapped_rows.append({
+                "kegg_id": matched_kid,
+                "symbol": matched_label,
+                "log2FC": row["log2FC"],
+                "FDR": row["FDR"],
+                "PVAL": row["PVAL"],
+            })
+
+    mapped_df = pd.DataFrame(mapped_rows)
+    print(f"[INFO] Total microarray probesets mapped to KEGG 'eco': {len(mapped_df)}")
+
+    sig = mapped_df[
+        (mapped_df[stat_col] < stat_cut) & (mapped_df["log2FC"].abs() >= lfc_cut)
+    ].copy()
+
+    if not sig.empty:
+        sig = sig.loc[sig.groupby("kegg_id")["log2FC"].apply(lambda s: s.abs().idxmax())]
+
+    print(f"[INFO] Mode '{mode_tag}' -> Significant DEGs: {len(sig)}")
+    return sig, mode_tag, lfc_cut, stat_col, stat_cut
+
+
+# ==============================================================================
+# 3. RENDER CONTINUOUS GRADIENT KEGG DIAGRAMS
+# ==============================================================================
+def render_pathway(pid: str, sig_df: pd.DataFrame, out_dir: str, mode_tag: str, lfc_cut: float, stat_col: str, stat_cut: float):
+    r_png = requests.get(f"{KEGG_BASE}/get/{pid}/image", timeout=30)
+    r_kgml = requests.get(f"{KEGG_BASE}/get/{pid}/kgml", timeout=30)
+    if r_png.status_code != 200 or r_kgml.status_code != 200:
+        print(f"  [WARN] Could not fetch {pid}")
+        return []
+
+    img = Image.open(io.BytesIO(r_png.content)).convert("RGBA")
+    pw = KGML_parser.read(io.StringIO(r_kgml.text))
+
+    lfc_map = dict(zip(sig_df["kegg_id"], sig_df["log2FC"])) if not sig_df.empty else {}
+    sym_map = dict(zip(sig_df["kegg_id"], sig_df["symbol"])) if not sig_df.empty else {}
+
+    cmap = plt.get_cmap("RdBu_r")
+    norm = mcolors.TwoSlopeNorm(vmin=VMIN, vcenter=0.0, vmax=VMAX)
+
+    fig, ax = plt.subplots(figsize=(img.width / 85, img.height / 85), dpi=150)
+    ax.imshow(img)
+    ax.axis("off")
+
+    hits = []
+    for entry in pw.entries.values():
+        if entry.type != "gene":
+            continue
+        genes = entry.name.split()
+        lfcs = [lfc_map[g] for g in genes if g in lfc_map]
+        if not lfcs:
+            continue
+
+        dom = max(lfcs, key=abs)
+        rgba = cmap(norm(np.clip(dom, VMIN, VMAX)))
+
+        for gr in entry.graphics:
+            if gr.type != "rectangle":
+                continue
+            rect = Rectangle(
+                (gr.x - gr.width / 2.0, gr.y - gr.height / 2.0),
+                gr.width, gr.height,
+                facecolor=rgba, edgecolor="#111111", linewidth=1.2, alpha=0.72, zorder=4
+            )
+            ax.add_patch(rect)
+            hits.append({
+                "pathway_id": pid,
+                "pathway_name": pw.title,
+                "kegg_box": gr.name,
+                "kegg_genes": ";".join([g for g in genes if g in lfc_map]),
+                "gene_labels": ";".join([sym_map[g] for g in genes if g in sym_map]),
+                "log2FC": round(dom, 4),
+                "direction": "UP" if dom > 0 else "DOWN",
+            })
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.022, pad=0.015, shrink=0.55)
+    cbar.set_label(f"log2FC (|log2FC|>={lfc_cut}, {stat_col}<{stat_cut})", fontsize=9)
+
+    ax.set_title(
+        f"E. coli K-12 MG1655 (GLDS-43 Clinorotation uG vs 1G) — {pw.title} ({pid})\n"
+        f"Hits: {len(hits)} [{mode_tag}]",
+        fontsize=11, fontweight="bold", pad=10
+    )
+
+    out_base = os.path.join(out_dir, f"GLDS43_{mode_tag}_{pid}")
+    plt.tight_layout()
+    fig.savefig(f"{out_base}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(f"{out_base}.pdf", bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [OK] {pid} ({pw.title}): {len(hits)} hits")
+    return hits
+
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    sig_df, mode_tag, lfc_cut, stat_col, stat_cut = load_and_filter_glds43(CSV_PATH)
+
+    all_hits = []
+    for pid in PATHWAYS:
+        all_hits.extend(render_pathway(pid, sig_df, OUTPUT_DIR, mode_tag, lfc_cut, stat_col, stat_cut))
+        time.sleep(0.35)
+
+    out_csv = os.path.join(OUTPUT_DIR, f"GLDS43_{mode_tag}_pathways.csv")
+    pd.DataFrame(all_hits).to_csv(out_csv, index=False)
+    print(f"\n[DONE] Saved diagrams and summary CSV to: {out_csv}")
+
+
+if __name__ == "__main__":
+    main()
