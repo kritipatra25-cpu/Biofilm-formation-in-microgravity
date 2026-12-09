@@ -1,0 +1,294 @@
+import io
+import os
+import time
+import zipfile
+import requests
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.patches import Rectangle
+from PIL import Image
+from Bio.KEGG.KGML import KGML_parser
+
+# ==============================================================================
+# 1. CONFIGURATION (Reads directly from your attached ZIP file)
+# ==============================================================================
+ZIP_PATH = "GLDS-554_rna-seq_DESeq2.zip"
+
+# Choose which contrast inside the ZIP to plot:
+# Options:
+#   "DESeq2/SS316/SS316_day1_by_gravity.xlsx"
+#   "DESeq2/SS316/SS316_day2_by_gravity.xlsx"
+#   "DESeq2/SS316/SS316_day3_by_gravity.xlsx"  <-- Mature Day 3 Biofilm (Recommended)
+#   "DESeq2/pSS316/pSS316_day3_by_gravity.xlsx"
+#   "DESeq2/LIS/MIT_day3_by_gravity.xlsx"
+TARGET_XLSX = "DESeq2/SS316/SS316_day3_by_gravity.xlsx"
+
+OUTPUT_DIR = "kegg_pa14_diagrams"
+ORG_CODE = "pau"       # KEGG organism code for P. aeruginosa UCBPP-PA14
+LFC_CUTOFF = 1.0       # |log2FC| >= 1.0
+FDR_CUTOFF = 0.05      # padj / FDR < 0.05
+VMIN, VMAX = -3.0, 3.0 # Gradient colorbar range
+
+PATHWAYS = [
+    "pau02025",  # Biofilm formation - Pseudomonas aeruginosa
+    "pau02020",  # Two-component system
+    "pau02024",  # Quorum sensing
+    "pau02040",  # Flagellar assembly
+    "pau02030",  # Bacterial chemotaxis
+    "pau03070",  # Bacterial secretion system
+    "pau00010",  # Glycolysis / Gluconeogenesis
+    "pau00020",  # Citrate cycle (TCA cycle)
+]
+
+KEGG_BASE = "https://rest.kegg.jp"
+
+
+# ==============================================================================
+# 2. SMART EXCEL LOADER & COLUMN AUTO-DETECTOR
+# ==============================================================================
+def load_xlsx_from_zip(zip_path: str, internal_xlsx: str) -> pd.DataFrame:
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(f"Could not find '{zip_path}' in {os.getcwd()}")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        if internal_xlsx not in zf.namelist():
+            valid = [f for f in zf.namelist() if f.endswith(".xlsx") and "__MACOSX" not in f and "~$" not in f]
+            raise FileNotFoundError(
+                f"'{internal_xlsx}' not found in ZIP. Available .xlsx files:\n" + "\n".join(valid)
+            )
+        with zf.open(internal_xlsx) as f:
+            df = pd.read_excel(io.BytesIO(f.read()), engine="openpyxl")
+
+    print(f"[INFO] Loaded '{internal_xlsx}' ({len(df)} rows)")
+    print(f"[INFO] Columns detected: {list(df.columns)}")
+    return df
+
+
+def detect_columns(df: pd.DataFrame):
+    """Automatically detect Gene ID, Symbol, log2FoldChange, and padj columns."""
+    cols_lower = {c.lower().strip(): c for c in df.columns}
+
+    # 1. Detect log2FoldChange column
+    lfc_col = None
+    for cand in ["log2foldchange", "log2fc", "lfc", "logfc"]:
+        for cl, orig in cols_lower.items():
+            if cand in cl:
+                lfc_col = orig
+                break
+        if lfc_col:
+            break
+
+    # 2. Detect adjusted p-value (FDR) column
+    fdr_col = None
+    for cand in ["padj", "adj.p.val", "fdr", "qvalue", "q_val"]:
+        for cl, orig in cols_lower.items():
+            if cand in cl:
+                fdr_col = orig
+                break
+        if fdr_col:
+            break
+
+    # 3. Detect ID / locus_tag / symbol columns
+    id_candidates = []
+    for cl, orig in cols_lower.items():
+        if any(k in cl for k in ["gene", "locus", "id", "symbol", "name", "unnamed"]):
+            id_candidates.append(orig)
+
+    if not lfc_col or not fdr_col or not id_candidates:
+        raise ValueError(
+            f"Could not auto-detect required columns.\n"
+            f"Found columns: {list(df.columns)}\n"
+            f"First 3 rows:\n{df.head(3)}"
+        )
+
+    print(f"[INFO] Using columns -> IDs: {id_candidates} | log2FC: '{lfc_col}' | FDR: '{fdr_col}'")
+    return id_candidates, lfc_col, fdr_col
+
+
+# ==============================================================================
+# 3. KEGG REST API ID MAPPING FOR P. AERUGINOSA PA14 ('pau')
+# ==============================================================================
+def fetch_pau_kegg_maps():
+    """Build lookup maps from PA14 locus tags (PA14_xxxxx), Entrez IDs, and symbols to pau:..."""
+    print("[INFO] Downloading P. aeruginosa PA14 ('pau') gene dictionary from KEGG...")
+    r_list = requests.get(f"{KEGG_BASE}/list/{ORG_CODE}", timeout=30)
+    r_list.raise_for_status()
+
+    lookup = {}
+    for line in r_list.text.strip().splitlines():
+        parts = line.split("\t")
+        kegg_id = parts[0].strip()  # e.g., "pau:PA14_00010"
+        raw_locus = kegg_id.replace(f"{ORG_CODE}:", "").lower()
+        lookup[raw_locus] = kegg_id
+        lookup[kegg_id.lower()] = kegg_id
+
+        # Parse gene symbols before the semicolon
+        desc = parts[-1]
+        symbols_part = desc.split(";")[0]
+        for sym in symbols_part.split(","):
+            s = sym.strip().lower()
+            if s and s not in lookup:
+                lookup[s] = kegg_id
+
+    # Also fetch NCBI Entrez ID -> KEGG mapping
+    r_conv = requests.get(f"{KEGG_BASE}/conv/{ORG_CODE}/ncbi-geneid", timeout=30)
+    if r_conv.status_code == 200:
+        for line in r_conv.text.strip().splitlines():
+            ncbi_id, kegg_id = line.split("\t")
+            lookup[ncbi_id.replace("ncbi-geneid:", "").strip().lower()] = kegg_id.strip()
+
+    return lookup
+
+
+def map_and_filter_degs(df: pd.DataFrame, id_cols: list, lfc_col: str, fdr_col: str) -> pd.DataFrame:
+    kegg_lookup = fetch_pau_kegg_maps()
+
+    # Try mapping across all candidate ID/symbol columns in order
+    df["kegg_id"] = np.nan
+    for col in id_cols:
+        cleaned = (
+            df[col]
+            .astype(str)
+            .str.replace(r"\.0$", "", regex=True)
+            .str.strip()
+            .str.lower()
+        )
+        mapped_col = cleaned.map(kegg_lookup)
+        df["kegg_id"] = df["kegg_id"].fillna(mapped_col)
+
+    # Keep a readable label from the first ID column
+    df["display_label"] = df[id_cols[0]].astype(str)
+    df["log2FC"] = pd.to_numeric(df[lfc_col], errors="coerce")
+    df["FDR"] = pd.to_numeric(df[fdr_col], errors="coerce")
+
+    mapped = df.dropna(subset=["kegg_id", "log2FC", "FDR"]).copy()
+    sig = mapped[(mapped["FDR"] < FDR_CUTOFF) & (mapped["log2FC"].abs() >= LFC_CUTOFF)].copy()
+
+    # Deduplicate by keeping strongest |log2FC| per KEGG gene
+    if not sig.empty:
+        sig = sig.loc[sig.groupby("kegg_id")["log2FC"].apply(lambda s: s.abs().idxmax())]
+
+    print(f"[INFO] Total genes mapped to KEGG 'pau': {len(mapped)}")
+    print(f"[INFO] Significant DEGs (|log2FC| >= {LFC_CUTOFF}, FDR < {FDR_CUTOFF}): {len(sig)}")
+    return sig
+
+
+# ==============================================================================
+# 4. KEGG KGML CONTINUOUS GRADIENT DIAGRAM RENDERER
+# ==============================================================================
+def render_pathway(pathway_id: str, sig_df: pd.DataFrame, out_dir: str):
+    r_png = requests.get(f"{KEGG_BASE}/get/{pathway_id}/image", timeout=30)
+    r_kgml = requests.get(f"{KEGG_BASE}/get/{pathway_id}/kgml", timeout=30)
+
+    if r_png.status_code != 200 or r_kgml.status_code != 200:
+        print(f"  [WARN] Could not fetch {pathway_id} (HTTP {r_png.status_code}).")
+        return []
+
+    base_img = Image.open(io.BytesIO(r_png.content)).convert("RGBA")
+    pathway = KGML_parser.read(io.StringIO(r_kgml.text))
+
+    lfc_dict = dict(zip(sig_df["kegg_id"], sig_df["log2FC"]))
+    label_dict = dict(zip(sig_df["kegg_id"], sig_df["display_label"]))
+
+    cmap = plt.get_cmap("RdBu_r")
+    norm = mcolors.TwoSlopeNorm(vmin=VMIN, vcenter=0.0, vmax=VMAX)
+
+    fig, ax = plt.subplots(figsize=(base_img.width / 85, base_img.height / 85), dpi=150)
+    ax.imshow(base_img)
+    ax.axis("off")
+
+    hits = []
+    for entry in pathway.entries.values():
+        if entry.type != "gene":
+            continue
+
+        entry_genes = entry.name.split()
+        matched_lfcs = [lfc_dict[g] for g in entry_genes if g in lfc_dict]
+        if not matched_lfcs:
+            continue
+
+        dominant_lfc = max(matched_lfcs, key=abs)
+        rgba = cmap(norm(np.clip(dominant_lfc, VMIN, VMAX)))
+
+        for graphic in entry.graphics:
+            if graphic.type != "rectangle":
+                continue
+            x0 = graphic.x - (graphic.width / 2.0)
+            y0 = graphic.y - (graphic.height / 2.0)
+
+            rect = Rectangle(
+                (x0, y0),
+                graphic.width,
+                graphic.height,
+                facecolor=rgba,
+                edgecolor="#111111",
+                linewidth=1.2,
+                alpha=0.72,
+                zorder=4,
+            )
+            ax.add_patch(rect)
+
+            matched_labels = [label_dict[g] for g in entry_genes if g in label_dict]
+            hits.append(
+                {
+                    "pathway_id": pathway_id,
+                    "pathway_name": pathway.title,
+                    "kegg_box": graphic.name,
+                    "kegg_genes": ";".join([g for g in entry_genes if g in lfc_dict]),
+                    "gene_labels": ";".join(matched_labels),
+                    "log2FC": round(dominant_lfc, 4),
+                    "direction": "UP" if dominant_lfc > 0 else "DOWN",
+                }
+            )
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.022, pad=0.015, shrink=0.55)
+    cbar.set_label(f"log2FC (|log2FC| >= {LFC_CUTOFF}, FDR < {FDR_CUTOFF})", fontsize=9)
+
+    contrast_name = os.path.basename(TARGET_XLSX).replace(".xlsx", "")
+    ax.set_title(
+        f"P. aeruginosa PA14 ({contrast_name}) — {pathway.title} ({pathway_id})\n"
+        f"Significant Pathway Hits: {len(hits)}",
+        fontsize=11,
+        fontweight="bold",
+        pad=10,
+    )
+
+    out_base = os.path.join(out_dir, f"{contrast_name}_{pathway_id}")
+    plt.tight_layout()
+    fig.savefig(f"{out_base}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(f"{out_base}.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"  [OK] {pathway_id} ({pathway.title}): {len(hits)} regulated nodes plotted.")
+    return hits
+
+
+# ==============================================================================
+# 5. RUN PIPELINE
+# ==============================================================================
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    df = load_xlsx_from_zip(ZIP_PATH, TARGET_XLSX)
+    id_cols, lfc_col, fdr_col = detect_columns(df)
+    sig_df = map_and_filter_degs(df, id_cols, lfc_col, fdr_col)
+
+    all_hits = []
+    for pid in PATHWAYS:
+        hits = render_pathway(pid, sig_df, OUTPUT_DIR)
+        all_hits.extend(hits)
+        time.sleep(0.35)
+
+    if all_hits:
+        summary_csv = os.path.join(OUTPUT_DIR, "PA14_mapped_biofilm_pathways.csv")
+        pd.DataFrame(all_hits).to_csv(summary_csv, index=False)
+        print(f"\n[DONE] Saved gene-to-pathway summary CSV: {summary_csv}")
+    else:
+        print("\n[WARN] 0 pathway nodes matched. Check the printed column names above.")
+
+
+if __name__ == "__main__":
+    main()
