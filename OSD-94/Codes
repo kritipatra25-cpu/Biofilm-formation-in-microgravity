@@ -1,0 +1,178 @@
+import io, os, re, time, requests
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.patches import Rectangle
+from PIL import Image
+from Bio.KEGG.KGML import KGML_parser
+
+CSV_PATH = "GLDS-95_rna_seq_differential_expression_GLbulkRNAseq.csv"
+OUTPUT_DIR = "kegg_ecoli_diagrams"
+ORG_CODE = "eco"
+LFC_CUTOFF = 1.0
+FDR_CUTOFF = 0.05
+VMIN, VMAX = -3.0, 3.0
+KEGG_BASE = "https://rest.kegg.jp"
+
+LFC_COL = "Log2fc_(25 microgram per milliliter & Space Flight)v(25 microgram per milliliter & Ground Control)"
+FDR_COL = "Adj.p.value_(25 microgram per milliliter & Space Flight)v(25 microgram per milliliter & Ground Control)"
+
+PATHWAYS = [
+    "eco02026", "eco02020", "eco02024", "eco02040",
+    "eco02030", "eco03070", "eco00010", "eco00020",
+]
+
+def build_e4v11_map(df, cache_path):
+    if os.path.exists(cache_path):
+        cached = pd.read_csv(cache_path)
+        if not cached.empty and cached["kegg_id"].notna().sum() > 0:
+            return cached
+
+    print("[INFO] Fetching KEGG E. coli ('eco') gene list...")
+    r_list = requests.get(f"{KEGG_BASE}/list/{ORG_CODE}", timeout=30)
+    r_list.raise_for_status()
+
+    sym_to_kegg = {}
+    for line in r_list.text.strip().splitlines():
+        parts = line.split("\t")
+        kid = parts[0].strip()
+        for sym in parts[-1].split(";")[0].split(","):
+            s = sym.strip().lower()
+            if s and s not in sym_to_kegg:
+                sym_to_kegg[s] = kid
+
+    sig_mask = (
+        (pd.to_numeric(df[FDR_COL], errors="coerce") < FDR_CUTOFF) &
+        (pd.to_numeric(df[LFC_COL], errors="coerce").abs() >= LFC_CUTOFF)
+    )
+    tags = df.loc[sig_mask, "gene_id"].dropna().unique().tolist()
+    print(f"[INFO] Mapping {len(tags)} significant E4V11_RS tags via NCBI Gene...")
+
+    rows = []
+    for i in range(0, len(tags), 50):
+        batch = tags[i : i + 50]
+        q = " OR ".join([f"{t}[Gene Name]" for t in batch])
+        try:
+            r1 = requests.post(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+                data={"db": "gene", "term": q, "retmax": 500, "retmode": "json"},
+                timeout=30,
+            )
+            ids = r1.json().get("esearchresult", {}).get("idlist", [])
+            if ids:
+                r2 = requests.post(
+                    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+                    data={"db": "gene", "id": ",".join(ids), "retmode": "json"},
+                    timeout=30,
+                )
+                res = r2.json().get("result", {})
+                for uid in ids:
+                    info = res.get(uid, {})
+                    name = str(info.get("name", "")).strip()
+                    aliases = str(info.get("otheraliases", "")).strip()
+                    desig = str(info.get("otherdesignations", "")).strip()
+                    found = re.findall(r"E4V11_RS\d+", f"{name} {aliases} {desig}")
+                    cands = [name] + [a.strip() for a in aliases.split(",")]
+                    cands = [c for c in cands if c and not c.startswith("E4V11_")]
+                    mkid, msym = None, (cands[0] if cands else "")
+                    for s in cands:
+                        if s.lower() in sym_to_kegg:
+                            mkid, msym = sym_to_kegg[s.lower()], s
+                            break
+                    for t in set(found):
+                        rows.append({"gene_id": t, "symbol": msym or t, "kegg_id": mkid})
+        except Exception as e:
+            print(f"  [WARN] Batch {i}: {e}")
+        time.sleep(0.35)
+
+    mdf = pd.DataFrame(rows).drop_duplicates("gene_id") if rows else pd.DataFrame(columns=["gene_id", "symbol", "kegg_id"])
+    mdf.to_csv(cache_path, index=False)
+    print(f"[INFO] Mapped {mdf['kegg_id'].notna().sum()} tags to KEGG 'eco'.")
+    return mdf
+
+def render_pathway(pid, sig_df, out_dir):
+    r_png = requests.get(f"{KEGG_BASE}/get/{pid}/image", timeout=30)
+    r_kgml = requests.get(f"{KEGG_BASE}/get/{pid}/kgml", timeout=30)
+    if r_png.status_code != 200 or r_kgml.status_code != 200:
+        return []
+
+    img = Image.open(io.BytesIO(r_png.content)).convert("RGBA")
+    pw = KGML_parser.read(io.StringIO(r_kgml.text))
+    lfc_map = dict(zip(sig_df["kegg_id"], sig_df["log2FC"]))
+    sym_map = dict(zip(sig_df["kegg_id"], sig_df["symbol"]))
+
+    cmap = plt.get_cmap("RdBu_r")
+    norm = mcolors.TwoSlopeNorm(vmin=VMIN, vcenter=0.0, vmax=VMAX)
+    fig, ax = plt.subplots(figsize=(img.width / 85, img.height / 85), dpi=150)
+    ax.imshow(img)
+    ax.axis("off")
+
+    hits = []
+    for entry in pw.entries.values():
+        if entry.type != "gene":
+            continue
+        genes = entry.name.split()
+        lfcs = [lfc_map[g] for g in genes if g in lfc_map]
+        if not lfcs:
+            continue
+        dom = max(lfcs, key=abs)
+        rgba = cmap(norm(np.clip(dom, VMIN, VMAX)))
+        for gr in entry.graphics:
+            if gr.type != "rectangle":
+                continue
+            rect = Rectangle(
+                (gr.x - gr.width / 2.0, gr.y - gr.height / 2.0),
+                gr.width, gr.height,
+                facecolor=rgba, edgecolor="#111111", linewidth=1.2, alpha=0.72, zorder=4
+            )
+            ax.add_patch(rect)
+            hits.append({
+                "pathway_id": pid,
+                "pathway_name": pw.title,
+                "kegg_box": gr.name,
+                "kegg_genes": ";".join([g for g in genes if g in lfc_map]),
+                "gene_labels": ";".join([sym_map[g] for g in genes if g in sym_map]),
+                "log2FC": round(dom, 4),
+                "direction": "UP" if dom > 0 else "DOWN",
+            })
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.022, pad=0.015, shrink=0.55)
+    cbar.set_label(f"log2FC (|log2FC|>={LFC_CUTOFF}, FDR<{FDR_CUTOFF})", fontsize=9)
+    ax.set_title(f"E. coli (OSD-95 25ug/mL) - {pw.title} ({pid}) | Hits: {len(hits)}", fontsize=11, fontweight="bold")
+
+    out_base = os.path.join(out_dir, f"OSD95_25ug_{pid}")
+    plt.tight_layout()
+    fig.savefig(f"{out_base}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(f"{out_base}.pdf", bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [OK] {pid} ({pw.title}): {len(hits)} hits")
+    return hits
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    df = pd.read_csv(CSV_PATH)
+    mdf = build_e4v11_map(df, os.path.join(OUTPUT_DIR, "e4v11_to_eco_map.csv"))
+    merged = df[["gene_id", LFC_COL, FDR_COL]].merge(mdf, on="gene_id")
+    merged["log2FC"] = pd.to_numeric(merged[LFC_COL], errors="coerce")
+    merged["FDR"] = pd.to_numeric(merged[FDR_COL], errors="coerce")
+    sig = merged.dropna(subset=["kegg_id", "log2FC", "FDR"])
+    sig = sig[(sig["FDR"] < FDR_CUTOFF) & (sig["log2FC"].abs() >= LFC_CUTOFF)].copy()
+    if not sig.empty:
+        sig = sig.loc[sig.groupby("kegg_id")["log2FC"].apply(lambda s: s.abs().idxmax())]
+    print(f"[INFO] Significant DEGs mapped to KEGG: {len(sig)}")
+
+    all_hits = []
+    for pid in PATHWAYS:
+        all_hits.extend(render_pathway(pid, sig, OUTPUT_DIR))
+        time.sleep(0.35)
+
+    if all_hits:
+        out_csv = os.path.join(OUTPUT_DIR, "Ecoli_mapped_biofilm_pathways.csv")
+        pd.DataFrame(all_hits).to_csv(out_csv, index=False)
+        print(f"[DONE] Saved {out_csv}")
+
+if __name__ == "__main__":
+    main()
