@@ -1,0 +1,213 @@
+import io, os, time, requests
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.patches import Rectangle
+from PIL import Image
+from Bio.KEGG.KGML import KGML_parser
+
+# ==============================================================================
+# 1. CONFIGURATION FOR STREPTOCOCCUS MUTANS UA159 (OSD-106 / GSE90166)
+# ==============================================================================
+XLSX_PATH = "41526_2016_6_MOESM6_ESM.xlsx"
+SHEET_NAME = "gene_exp"
+OUTPUT_DIR = "kegg_smutans_diagrams"
+ORG_CODE = "smu"
+KEGG_BASE = "https://rest.kegg.jp"
+
+FDR_CUTOFF = 0.05
+LFC_CUTOFF = 1.0
+VMIN, VMAX = -3.0, 3.0
+
+PATHWAYS = [
+    "smu02024",  # Quorum sensing (ComCDE / competence / mutacins)
+    "smu02020",  # Two-component system
+    "smu00500",  # Starch and sucrose metabolism (glucan/glycogen matrix)
+    "smu02060",  # Phosphotransferase system (PTS)
+    "smu00010",  # Glycolysis / Gluconeogenesis
+    "smu00020",  # Citrate cycle (TCA cycle)
+]
+
+
+# ==============================================================================
+# 2. BUILD KEGG 'smu' DICTIONARY (BOTH SMU_ LOCUS TAGS & GENE SYMBOLS)
+# ==============================================================================
+def fetch_smu_lookup():
+    print("[INFO] Downloading S. mutans UA159 ('smu') gene dictionary from KEGG...")
+    lookup = {}
+    r_list = requests.get(f"{KEGG_BASE}/list/{ORG_CODE}", timeout=30)
+    r_list.raise_for_status()
+
+    for line in r_list.text.strip().splitlines():
+        parts = line.split("\t")
+        kid = parts[0].strip()  # e.g., smu:SMU_1916
+        locus = kid.replace(f"{ORG_CODE}:", "").lower()
+        lookup[locus] = kid
+        lookup[kid.lower()] = kid
+        for sym in parts[-1].split(";")[0].split(","):
+            s = sym.strip().lower()
+            if s and s not in lookup:
+                lookup[s] = kid
+
+    return lookup
+
+
+def load_and_filter_smutans(xlsx_path: str):
+    if not os.path.exists(xlsx_path):
+        raise FileNotFoundError(f"Could not find '{xlsx_path}' in {os.getcwd()}")
+
+    df = pd.read_excel(xlsx_path, sheet_name=SHEET_NAME)
+    lookup = fetch_smu_lookup()
+
+    # Keep all valid data rows (removes the 5 shifted rows where sample_1 != 'Micro-G_3')
+    df = df[df["sample_1"].astype(str).str.strip() == "Micro-G_3"].copy()
+    df["gene_clean"] = df["gene"].astype(str).str.strip()
+
+    df["lfc_paper"] = pd.to_numeric(df["log2(fold_change)"], errors="coerce")
+    df["qval"] = pd.to_numeric(df["q_value"], errors="coerce")
+
+    # Replace +/-inf (zero FPKM in one group) with +/-4.0 before flipping sign
+    df["lfc_paper"] = df["lfc_paper"].replace([np.inf, -np.inf], [4.0, -4.0])
+
+    # Flip sign: paper reports log2(Normal-G / Micro-G); multiply by -1 so
+    # positive log2FC = UPREGULATED in Simulated Microgravity (matches PA14 & E. coli)
+    df["log2FC"] = -1.0 * df["lfc_paper"]
+
+    df["kegg_id"] = df["gene_clean"].str.lower().map(lookup)
+    mapped = df.dropna(subset=["kegg_id", "log2FC", "qval"]).copy()
+    print(f"[INFO] Valid rows (SMU_ + symbols) mapped to KEGG 'smu': {len(mapped)}")
+
+    sig = mapped[(mapped["qval"] < FDR_CUTOFF) & (mapped["log2FC"].abs() >= LFC_CUTOFF)].copy()
+    sig = sig.loc[sig.groupby("kegg_id")["log2FC"].apply(lambda s: s.abs().idxmax())]
+
+    up_cnt = (sig["log2FC"] >= LFC_CUTOFF).sum()
+    dn_cnt = (sig["log2FC"] <= -LFC_CUTOFF).sum()
+    print(f"[INFO] Significant DEGs (q < {FDR_CUTOFF}, |log2FC| >= {LFC_CUTOFF}): {len(sig)} ({up_cnt} UP, {dn_cnt} DOWN in uG)")
+    return sig
+
+
+# ==============================================================================
+# 3. RENDER CONTINUOUS GRADIENT KEGG DIAGRAMS WITH GENE SYMBOL BADGES
+# ==============================================================================
+def render_pathway(pid: str, sig_df: pd.DataFrame, out_dir: str):
+    r_png = requests.get(f"{KEGG_BASE}/get/{pid}/image", timeout=30)
+    r_kgml = requests.get(f"{KEGG_BASE}/get/{pid}/kgml", timeout=30)
+    if r_png.status_code != 200 or r_kgml.status_code != 200:
+        print(f"  [WARN] Could not fetch {pid}")
+        return []
+
+    img = Image.open(io.BytesIO(r_png.content)).convert("RGBA")
+    pw = KGML_parser.read(io.StringIO(r_kgml.text))
+
+    lfc_map = dict(zip(sig_df["kegg_id"], sig_df["log2FC"]))
+    sym_map = dict(zip(sig_df["kegg_id"], sig_df["gene_clean"]))
+    func_map = dict(zip(sig_df["kegg_id"], sig_df["function"].fillna("")))
+
+    cmap = plt.get_cmap("RdBu_r")
+    norm = mcolors.TwoSlopeNorm(vmin=VMIN, vcenter=0.0, vmax=VMAX)
+
+    fig, ax = plt.subplots(figsize=(img.width / 85, img.height / 85), dpi=150)
+    ax.imshow(img)
+    ax.axis("off")
+
+    hits = []
+    placed_labels = []  # Track (x, y) to avoid stacking duplicate text badges
+
+    for entry in pw.entries.values():
+        if entry.type != "gene":
+            continue
+        genes = entry.name.split()
+        matched = [g for g in genes if g in lfc_map]
+        if not matched:
+            continue
+
+        # Sort matched genes by strongest |log2FC|
+        matched_sorted = sorted(matched, key=lambda g: abs(lfc_map[g]), reverse=True)
+        dom = lfc_map[matched_sorted[0]]
+        rgba = cmap(norm(np.clip(dom, VMIN, VMAX)))
+
+        # Build concise gene label (e.g., "glgB (+1.78)" or "ptcB/ptcC (+2.36)")
+        top_syms = "/".join([sym_map[g] for g in matched_sorted[:2]])
+        if len(matched_sorted) > 2:
+            top_syms += f"+{len(matched_sorted)-2}"
+        badge_text = f"{top_syms} ({dom:+.2f})"
+        border_col = "#8b0000" if dom > 0 else "#08306b"
+
+        for gr in entry.graphics:
+            if gr.type != "rectangle":
+                continue
+            rect = Rectangle(
+                (gr.x - gr.width / 2.0, gr.y - gr.height / 2.0),
+                gr.width, gr.height,
+                facecolor=rgba, edgecolor="#111111", linewidth=1.2, alpha=0.72, zorder=4
+            )
+            ax.add_patch(rect)
+
+            # Place gene symbol badge directly above the box (staggered if crowded)
+            lx, ly = gr.x, gr.y - gr.height / 2.0 - 4
+            for px, py in placed_labels:
+                if abs(lx - px) < 55 and abs(ly - py) < 12:
+                    ly -= 12
+            placed_labels.append((lx, ly))
+
+            ax.text(
+                lx, ly, badge_text,
+                fontsize=5.8, fontweight="bold", color="#111111",
+                ha="center", va="bottom", zorder=6,
+                bbox=dict(
+                    boxstyle="round,pad=0.18",
+                    facecolor="white",
+                    edgecolor=border_col,
+                    linewidth=0.8,
+                    alpha=0.92,
+                )
+            )
+
+            hits.append({
+                "pathway_id": pid,
+                "pathway_name": pw.title,
+                "kegg_box": gr.name,
+                "kegg_genes": ";".join(matched_sorted),
+                "gene_ids": ";".join([sym_map[g] for g in matched_sorted]),
+                "functions": ";".join([str(func_map[g]) for g in matched_sorted]),
+                "log2FC_uG_vs_1G": round(dom, 4),
+                "direction_in_uG": "UP" if dom > 0 else "DOWN",
+            })
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.022, pad=0.015, shrink=0.55)
+    cbar.set_label(f"log2FC uG/1G (|log2FC|>={LFC_CUTOFF}, q<{FDR_CUTOFF})", fontsize=9)
+
+    ax.set_title(
+        f"S. mutans UA159 (OSD-106 HARV uG vs 1G) — {pw.title} ({pid})\n"
+        f"Significant Pathway Hits: {len(hits)}",
+        fontsize=11, fontweight="bold", pad=10
+    )
+
+    out_base = os.path.join(out_dir, f"OSD106_smu_{pid}_labeled")
+    plt.tight_layout()
+    fig.savefig(f"{out_base}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(f"{out_base}.pdf", bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [OK] {pid} ({pw.title}): {len(hits)} hits -> {out_base}.png")
+    return hits
+
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    sig_df = load_and_filter_smutans(XLSX_PATH)
+
+    all_hits = []
+    for pid in PATHWAYS:
+        all_hits.extend(render_pathway(pid, sig_df, OUTPUT_DIR))
+        time.sleep(0.35)
+
+    out_csv = os.path.join(OUTPUT_DIR, "OSD106_smu_biofilm_pathways_labeled.csv")
+    pd.DataFrame(all_hits).to_csv(out_csv, index=False)
+    print(f"\n[DONE] Saved labeled diagrams and summary CSV to: {out_csv}")
+
+
+if __name__ == "__main__":
+    main()
