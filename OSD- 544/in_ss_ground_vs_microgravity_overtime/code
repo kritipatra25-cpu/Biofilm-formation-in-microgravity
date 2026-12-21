@@ -1,0 +1,147 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.colors import TwoSlopeNorm
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+FILES = {
+    "Day 1": "SS_day1_by_gravity.xlsx",
+    "Day 2": "SS_day2_by_gravity.xlsx",
+    "Day 3": "SS_day3_by_gravity.xlsx",
+}
+
+OUTPUT_PNG = "pau02025_microgravity_vs_ground_heatmap_verified.png"
+OUTPUT_PDF = "pau02025_microgravity_vs_ground_heatmap_verified.pdf"
+
+# Tighter color scale so moderate Day 3 changes are clearly visible (0 = pure white)
+VMIN, VCENTER, VMAX = -1.5, 0.0, 1.5
+
+# Complete list of 111 PA14 genes in KEGG pau02025 (Biofilm formation)
+PAU02025_GENES = [
+    "PA14_00875", "PA14_00890", "PA14_00900", "PA14_00910", "PA14_00940",
+    "PA14_00970", "PA14_00980", "PA14_00990", "PA14_01010", "PA14_01020",
+    "PA14_01030", "PA14_01080", "PA14_01100", "PA14_02110", "PA14_03240",
+    "PA14_03580", "PA14_05320", "PA14_05330", "PA14_05340", "PA14_05360",
+    "PA14_05390", "PA14_05410", "PA14_06875", "PA14_07940", "PA14_08340",
+    "PA14_08370", "PA14_16430", "PA14_16440", "PA14_16460", "PA14_16470",
+    "PA14_16480", "PA14_16500", "PA14_18380", "PA14_18550", "PA14_19100",
+    "PA14_19110", "PA14_19120", "PA14_19130", "PA14_19340", "PA14_20730",
+    "PA14_20770", "PA14_20780", "PA14_20800", "PA14_22620", "PA14_24480",
+    "PA14_24490", "PA14_24500", "PA14_24510", "PA14_24530", "PA14_24550",
+    "PA14_24560", "PA14_27550", "PA14_27700", "PA14_30630", "PA14_30650",
+    "PA14_31290", "PA14_31300", "PA14_33990", "PA14_34000", "PA14_34030",
+    "PA14_34050", "PA14_34070", "PA14_34100", "PA14_34130", "PA14_34140",
+    "PA14_35600", "PA14_35620", "PA14_35630", "PA14_35640", "PA14_35650",
+    "PA14_35670", "PA14_35680", "PA14_35690", "PA14_38970", "PA14_42220",
+    "PA14_42390", "PA14_42890", "PA14_42900", "PA14_42920", "PA14_42980",
+    "PA14_42990", "PA14_43030", "PA14_43040", "PA14_43070", "PA14_43670",
+    "PA14_44890", "PA14_45630", "PA14_45940", "PA14_45960", "PA14_49760",
+    "PA14_49890", "PA14_50060", "PA14_50220", "PA14_51340", "PA14_51350",
+    "PA14_51360", "PA14_51380", "PA14_51390", "PA14_51410", "PA14_51420",
+    "PA14_51430", "PA14_52260", "PA14_52570", "PA14_56280", "PA14_56790",
+    "PA14_64230", "PA14_65520", "PA14_65540", "PA14_65690", "PA14_69560",
+    "PA14_71970",
+]
+
+GENE_NAMES = {
+    "PA14_00875": "ppkA", "PA14_01100": "clpB", "PA14_03240": "hcpC",
+    "PA14_05320": "pilG", "PA14_05330": "pilH", "PA14_05340": "pilI",
+    "PA14_05360": "pilJ", "PA14_05390": "chpA", "PA14_05410": "chpC",
+    "PA14_06875": "rsmY", "PA14_07940": "trpE", "PA14_08340": "trpG",
+    "PA14_08370": "vfr",  "PA14_16430": "wspA", "PA14_16440": "wspB",
+    "PA14_16460": "wspD", "PA14_16470": "wspE", "PA14_16480": "wspF",
+    "PA14_16500": "wspR", "PA14_18380": "algA", "PA14_18550": "alg44",
+    "PA14_19100": "rhlA", "PA14_19110": "rhlB", "PA14_19120": "rhlR",
+    "PA14_19130": "rhlI", "PA14_20730": "flgM", "PA14_20770": "hsbA",
+    "PA14_22620": "cyaB", "PA14_24480": "pelA", "PA14_24490": "pelB",
+    "PA14_24500": "pelC", "PA14_24510": "pelD", "PA14_24530": "pelE",
+    "PA14_24550": "pelF", "PA14_24560": "pelG", "PA14_30630": "pqsH",
+    "PA14_30650": "gacA", "PA14_31290": "pa1L", "PA14_35600": "pslL",
+    "PA14_35620": "pslK", "PA14_35630": "pslJ", "PA14_35640": "pslI",
+    "PA14_35650": "pslH", "PA14_35670": "pslG", "PA14_35680": "pslF",
+    "PA14_35690": "pslE", "PA14_42390": "exsA", "PA14_42890": "stp1",
+    "PA14_43070": "hcpD", "PA14_44890": "hcpA", "PA14_45630": "fliA",
+    "PA14_45940": "lasI", "PA14_45960": "lasR", "PA14_49760": "rhlC",
+    "PA14_50220": "fleQ", "PA14_51340": "mvfR", "PA14_51350": "phnB",
+    "PA14_51360": "phnA", "PA14_51380": "pqsE", "PA14_51390": "pqsD",
+    "PA14_51410": "pqsC", "PA14_51420": "pqsB", "PA14_51430": "pqsA",
+    "PA14_52260": "lemA", "PA14_52570": "rsmA", "PA14_64230": "retS",
+    "PA14_65540": "fimX", "PA14_65690": "icc",  "PA14_69560": "hcpB",
+    "PA14_71970": "wbpW",
+}
+
+# =============================================================================
+# 2. LOAD & VERIFY DAY 1, DAY 2, AND DAY 3 DESEQ2 TABLES
+# =============================================================================
+lfc_df = pd.DataFrame(index=PAU02025_GENES)
+padj_df = pd.DataFrame(index=PAU02025_GENES)
+
+for day_label, path in FILES.items():
+    xls = pd.ExcelFile(path)
+    df = pd.read_excel(path, sheet_name=xls.sheet_names[0], index_col=0)
+    df.index = df.index.astype(str).str.strip().str.upper()
+    df["log2FoldChange"] = pd.to_numeric(df["log2FoldChange"], errors="coerce")
+    df["padj"] = pd.to_numeric(df["padj"], errors="coerce")
+
+    matched = df.index.intersection(PAU02025_GENES)
+    print(f"{day_label} ({path}): matched {len(matched)}/111 | "
+          f"LFC range [{df.loc[matched, 'log2FoldChange'].min():.2f}, "
+          f"{df.loc[matched, 'log2FoldChange'].max():.2f}] | "
+          f"padj < 0.05: {(df.loc[matched, 'padj'] < 0.05).sum()}")
+
+    lfc_df[day_label] = df["log2FoldChange"].reindex(PAU02025_GENES)
+    padj_df[day_label] = df["padj"].reindex(PAU02025_GENES)
+
+# Sort by 3-day MEAN log2FC (no artificial Day 3 gradient!)
+sort_order = lfc_df.mean(axis=1).sort_values(ascending=False).index
+lfc_df = lfc_df.loc[sort_order]
+padj_df = padj_df.loc[sort_order]
+
+y_labels = [
+    f"{GENE_NAMES[g]} ({g})" if g in GENE_NAMES else g
+    for g in lfc_df.index
+]
+
+# =============================================================================
+# 3. PLOT COMBINED HEATMAP WITH NUMERIC VALUES INSIDE EACH CELL
+# =============================================================================
+fig, ax = plt.subplots(figsize=(8.0, 26), dpi=180)
+
+norm = TwoSlopeNorm(vmin=VMIN, vcenter=VCENTER, vmax=VMAX)
+im = ax.imshow(lfc_df.values, cmap="RdBu_r", norm=norm, aspect="auto")
+
+# Write exact log2FC value + significance star inside every cell
+for i in range(lfc_df.shape[0]):
+    for j in range(lfc_df.shape[1]):
+        val = lfc_df.iloc[i, j]
+        p = padj_df.iloc[i, j]
+        if pd.notna(val):
+            star = "**" if (pd.notna(p) and p < 0.01) else ("*" if (pd.notna(p) and p < 0.05) else "")
+            cell_txt = f"{val:+.2f}{star}"
+            txt_color = "white" if abs(val) >= 0.95 else "#111111"
+            ax.text(j, i, cell_txt, ha="center", va="center",
+                    color=txt_color, fontsize=6.0, fontweight="bold" if star else "normal")
+
+ax.set_xticks(range(len(lfc_df.columns)))
+ax.set_xticklabels([f"{d}\n(μg vs 1g)" for d in lfc_df.columns], fontsize=11, fontweight="bold")
+ax.set_yticks(range(len(y_labels)))
+ax.set_yticklabels(y_labels, fontsize=6.5)
+
+ax.set_title(
+    "KEGG pau02025 Biofilm Genes (n = 111): Microgravity vs Ground\n"
+    "Sorted by 3-day mean log2FC  |  Red = up in μg, Blue = down in μg  (* padj<0.05, ** padj<0.01)",
+    fontsize=11, fontweight="bold", pad=12,
+)
+
+cbar = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.03)
+cbar.set_label("log2FoldChange (μg / 1g; clipped at ±1.5)", fontsize=10, fontweight="bold")
+cbar.set_ticks([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
+
+plt.tight_layout()
+fig.savefig(OUTPUT_PNG, dpi=200, bbox_inches="tight", facecolor="white")
+fig.savefig(OUTPUT_PDF, bbox_inches="tight", facecolor="white")
+plt.close(fig)
+
+print(f"\nSaved:\n  - {OUTPUT_PNG}\n  - {OUTPUT_PDF}")
